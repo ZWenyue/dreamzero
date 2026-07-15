@@ -1742,9 +1742,14 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         state: torch.Tensor | None,
         kv_cache: list[torch.Tensor],
         current_start_frame: int,
-    ) -> tuple[torch.Tensor, torch.Tensor | None, list[torch.Tensor]]:
+    ) -> tuple[torch.Tensor, torch.Tensor | None, list[torch.Tensor], torch.Tensor]:
         r"""
         Forward pass through the diffusion model blocks.
+
+        Also returns ``vl_embs``: the video-token hidden states taken after the
+        full transformer stack but *before* the noise-prediction head. This is
+        the frozen world representation consumed by the fast action cerebellum
+        (Fast-Slow WAM). Shape: [B, seq_len, dim] (e.g. [B, 100, 3072]).
         """
         x = x.flatten(start_dim=2).transpose(1, 2)
 
@@ -1818,10 +1823,14 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         x_video = x[:, :seq_len]
         e_video = e[:, :seq_len]
 
+        # World representation for the fast cerebellum: video-token hidden states
+        # after the transformer stack, before the noise-prediction head.
+        vl_embs = x_video.clone()
+
         # Unpatchify video-only tokens
         x_video = self.head(x_video, e_video.unsqueeze(2))
 
-        return x_video, action_noise_pred, updated_kv_caches
+        return x_video, action_noise_pred, updated_kv_caches, vl_embs
 
 
     def _forward_inference_trt(
@@ -1920,6 +1929,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         timestep_action=None,
         state=None,
         embodiment_id=None,
+        return_vl_embs: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None, list[torch.Tensor]]:
         r"""
         Run the diffusion model with kv caching.
@@ -1969,7 +1979,7 @@ class CausalWanModel(ModelMixin, ConfigMixin):
             start_frame=current_start_frame,
         )
 
-        x_video, action_noise_pred, updated_kv_caches = self._forward_blocks(
+        x_video, action_noise_pred, updated_kv_caches, vl_embs = self._forward_blocks(
             x=x,
             seq_len=seq_len,
             freqs=freqs,
@@ -1992,6 +2002,9 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         #    kv_cache[block_index] = updated_kv_cache.clone()
 
         video_noise_pred = self.unpatchify(x_video, grid_size)
+
+        if return_vl_embs:
+            return video_noise_pred, action_noise_pred, updated_kv_caches, vl_embs
 
         return video_noise_pred, action_noise_pred, updated_kv_caches
 
