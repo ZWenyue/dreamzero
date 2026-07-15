@@ -20,9 +20,27 @@ What we want to confirm against the Fast-Slow assumptions:
     (so the cerebellum knows which half of ``vl_embs`` to consume);
   - that the P1 export point matches what the head actually receives.
 
-Run on the 48GB 4090:
+Environment (RLinf .venv + DREAMZERO_PATH) and required deps:
 
+    # in the RLinf .venv (torch 2.6 cu124), the dreamzero policy stack also needs:
+    pip install diffusers "tianshou==0.5.1" albumentations decord
+
+    export DREAMZERO_PATH=/path/to/dreamzero
+    # conf.yaml uses heavy YAML anchors; lift OmegaConf's node-expansion cap:
+    export OMEGACONF_MAX_YAML_EXPANDED_NODES=none
     python scripts/dev/verify_vl_embs_droid.py --model_path ./checkpoints/DreamZero-DROID
+
+MEMORY / MACHINE REQUIREMENT: the 14B ``VLA.from_pretrained`` accumulates the full
+~45GB state_dict in host RAM *and* instantiates the model in fp32 (~56GB) *and*
+downloads the base Wan2.1-I2V-14B text/VAE components (their paths are null in the
+checkpoint config) -- peak host RAM >110GB. A 46GB-RAM box OOM-kills (exit 137)
+even with 64GB swap. Run on a machine with ample RAM, or first switch the load to
+a bf16 / low-CPU-mem streaming path (the 48GB GPU itself is big enough to hold the
+~40GB resident model). The GPU capture logic below is unaffected.
+
+What to look for in the output: ``vl_embs shape=(B, 1760, 5120)`` (or a longer seq
+once the causal KV window has history), dtype bfloat16, and whether B is doubled
+(cond+uncond CFG) -- that tells the cerebellum which half to consume.
 """
 
 from __future__ import annotations
