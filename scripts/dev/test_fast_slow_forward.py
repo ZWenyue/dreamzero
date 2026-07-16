@@ -1,7 +1,7 @@
 """Fast-Slow WAM (M2) forward smoke test.
 
 Verifies that the fast cerebellum can consume a frozen world representation
-``vl_embs`` (shape [B, 100, 3072], matching the WAN DiT hidden dim) plus the
+``vl_embs`` (shape [B, S, 5120], matching the WAN DiT hidden dim) plus the
 current robot ``state`` and produce a well-shaped action chunk.
 
 This is a shape/dtype/wiring check only. The cerebellum is randomly
@@ -39,12 +39,12 @@ from groot.vla.model.dreamzero.action_head.fast_cerebellum import (
 )
 
 
-# WAN2.2-TI2V-5B geometry (see wan_flow_matching_action_tf_wan22.yaml + proposal 2.2)
-WAN_DIT_DIM = 3072            # DiT hidden dim -> vl_embs last dim
-VIDEO_TOKENS_PER_BLOCK = 100  # num_frame_per_block(2) * frame_seqlen(50)
+# DreamZero-DROID 14B geometry (Wan2.1-I2V-14B backbone dim=5120)
+WAN_DIT_DIM = 5120            # DiT hidden dim -> vl_embs / world_tokens last dim
+VIDEO_TOKENS_PER_BLOCK = 100  # smoke length; real image block is ~1760 (2 * 880)
 ACTION_HORIZON = 24           # num_action_per_block
-ACTION_DIM = 8                # DROID: 7 joint + 1 gripper
-STATE_DIM = 8                 # DROID proprio (joint 7 + gripper 1)
+ACTION_DIM = 32               # max_action_dim (real DROID 8, padded/masked to 32)
+STATE_DIM = 64                # max_state_dim
 
 
 def test_cerebellum_forward(args) -> None:
@@ -60,7 +60,7 @@ def test_cerebellum_forward(args) -> None:
     )
     # Hard constraint: cross-attn K/V projection dim must equal vl_embs dim.
     assert config.diffusion_model_cfg["cross_attention_dim"] == WAN_DIT_DIM, (
-        "cross_attention_dim must match the WAN DiT hidden dim (3072)"
+        f"cross_attention_dim must match the WAN DiT hidden dim ({WAN_DIT_DIM})"
     )
 
     cerebellum = build_fast_cerebellum(config).to(device=device, dtype=dtype)
@@ -119,7 +119,7 @@ def test_end_to_end_with_dit(args) -> None:
     construction, then call
         _, _, _, vl_embs = model._forward_inference(..., return_vl_embs=True)
         cerebellum.predict_action(vl_embs, state)
-    and assert vl_embs.shape[-1] == 3072.
+    and assert vl_embs.shape[-1] == 5120.
     """
     raise SystemExit(
         "--with-dit end-to-end check is a stub: instantiate the WAN DiT with "

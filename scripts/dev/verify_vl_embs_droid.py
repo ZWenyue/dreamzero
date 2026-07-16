@@ -102,7 +102,8 @@ def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--model_path", default="./checkpoints/DreamZero-DROID")
     p.add_argument("--device", default="cuda:0")
-    p.add_argument("--height", type=int, default=176)
+    # DROID oxe transform expects (W, H) = (320, 180), not 176.
+    p.add_argument("--height", type=int, default=180)
     p.add_argument("--width", type=int, default=320)
     p.add_argument("--prompt", default="pick up the object")
     args = p.parse_args()

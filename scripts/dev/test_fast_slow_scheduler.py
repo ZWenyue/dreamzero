@@ -190,13 +190,19 @@ def test_reset():
 
 def test_real_cerebellum_smoke():
     torch.manual_seed(0)
+    # Match DreamZero-DROID 14B defaults: cross_attn dim=5120, padded action/state.
     cere = build_fast_cerebellum(
-        FastCerebellumConfig(action_model_type="DiT-B", action_dim=8, state_dim=8, action_horizon=4,
-                             num_inference_timesteps=2)
+        FastCerebellumConfig(
+            action_model_type="DiT-B",
+            action_dim=32,
+            state_dim=64,
+            action_horizon=4,
+            num_inference_timesteps=2,
+        )
     ).eval()
 
     def brain_encode(video_obs):
-        return torch.randn(1, 100, 3072)
+        return torch.randn(1, 100, 5120)
 
     ctrl = build_fast_slow_controller(
         brain_encode=brain_encode, cerebellum=cere,
@@ -205,9 +211,9 @@ def test_real_cerebellum_smoke():
 
     num_ticks = 6
     for t in range(num_ticks):
-        state = torch.randn(1, 1, 8)
+        state = torch.randn(1, 1, 64)
         action = ctrl.select_action(video_obs=None, state=state)
-        assert tuple(action.shape) == (1, 8), action.shape
+        assert tuple(action.shape) == (1, 32), action.shape
         assert torch.isfinite(action).all()
 
     # 6 ticks, k=2 -> 3 re-plans; N=2 -> brain called at re-plan 0 and 2 -> 2 calls
