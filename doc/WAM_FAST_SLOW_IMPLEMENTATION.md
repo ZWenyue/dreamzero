@@ -19,7 +19,8 @@
 | 真 `vl_embs` | 加载 DreamZero-DROID 14B，hook 捕获真实世界表征 shape/dtype/CFG | ✅ 已完成（见 §7.2 / §11） |
 | §7.3 微基准 | QFormer / 小脑 / 14B warm 延迟与显存 | ✅ 已完成（见 §7.3） |
 | P4-bridge | 真大脑 `vl_embs` → buffer → QFormer → 小脑 serve-tick 接线 | ✅ 已完成（见 §7.4；websocket flag 仍待） |
-| P3 | 小脑训练（蒸馏冷启动 / 联合微调，含 QFormer 联合训练） | ⛔ 未做（需定训练策略） |
+| P3-smoke | 真 14B `vl_embs` + teacher action，QFormer/小脑联合单样本过拟合 | ✅ 已完成（见 §7.5） |
+| P3-full | 离线特征数据集 + 蒸馏/冻结大脑正式训练 | ⛔ 未做 |
 | P4-serve | websocket `infer()` flag 切换「原 joint-DiT」/「快慢双系统」 | ⛔ 未做（bridge 已通，可挂 serve） |
 | P0 / P5 | 延迟基线、评测消融 | ⛔ 未做（组件+tick 基线已有；端到端待 serve flag） |
 
@@ -50,7 +51,8 @@ scripts/dev/
 ├── verify_vl_embs_droid.py            # 真实 14B vl_embs 捕获（GrootSimPolicy + head pre-hook）
 ├── bench_fast_slow_micro.py           # §7.3：QFormer / 小脑 / 串行管线 GPU 微基准
 ├── bench_brain_14b.py                 # §7.3：14B warm inference 延迟基线
-└── bench_fast_slow_serve_ticks.py     # P4：真大脑 + QFormer + 小脑 serve-tick 延迟
+├── bench_fast_slow_serve_ticks.py     # P4：真大脑 + QFormer + 小脑 serve-tick 延迟
+└── train_fast_slow_one_sample.py      # P3：真表征/teacher action 单样本联合过拟合
 ```
 
 ### 修改
@@ -404,6 +406,38 @@ python scripts/dev/bench_fast_slow_serve_ticks.py \
 
 **结论**：快慢分频在真实大脑出口上**形状与调度均正确**；非 refresh 路径已把单步动作延迟压到「小脑 replan ~15 ms / 消费 ~0 ms」，大脑仍只在 `1/(k·N)` 频率出现。下一步把同一 bridge 挂进 `DreamZeroPolicy.infer`（websocket flag）。
 
+### 7.5 P3 单样本可学性实验（真 14B 表征 + teacher action）
+
+目的：在正式构建离线训练集之前，先排除最核心风险——真实 `vl_embs` 经 QFormer 压缩后，小脑是否能收到有效梯度并拟合 DreamZero teacher 的 normalized action。
+
+实验流程：
+1. 加载 DreamZero-DROID 14B，跑一次 dummy DROID 因果推理；
+2. 捕获最后一个完整块 `vl_embs [1,1760,5120] bf16`；
+3. 直接取 teacher `model_pred["action_pred"] [1,24,32]` 和 normalized state `[1,1,64]`；
+4. 冻结 14B，联合优化 WorldTokenizer + FastCerebellum；
+5. 每步重置随机种子，固定 flow noise / timestep / dropout，确保 loss 下降反映真实优化而非随机波动。
+
+```bash
+python scripts/dev/train_fast_slow_one_sample.py \
+  --model_path ./checkpoints/DreamZero-DROID \
+  --device cuda:0 --steps 50 --lr 1e-4
+```
+
+**结果（2026-07-17，bf16，50 optimizer steps）**：
+
+| 指标 | 结果 |
+|---|---|
+| 初始 loss | **2.421875** |
+| 最终 train / eval loss | **0.000280 / 0.000248** |
+| loss 降幅 | **99.99%** |
+| tokenizer / cerebellum 梯度 | 均非零；全程下降 |
+| 训练速度 | **0.038 s/step**（50 步 1.9s，不含 14B 加载/特征提取） |
+| peak CUDA alloc | **47.12 GiB**（含驻留 14B teacher） |
+
+**结论**：真实 `vl_embs → QFormer → FastCerebellum` 的联合优化链路可学，P3 的 shape、dtype、loss、梯度接口均已打通。
+
+**边界**：这只是单个 synthetic observation 的 teacher-output 过拟合，不代表策略质量或泛化；本次默认蒸馏 teacher 的全部 32 个 padded action 输出。正式训练应使用真实 DROID 数据，并明确比较「仅真实 8 维 action mask」与「蒸馏 teacher 32 维输出」。
+
 ---
 
 ## 8. 环境注意事项
@@ -423,9 +457,11 @@ python scripts/dev/bench_fast_slow_serve_ticks.py \
 2. ~~**验证真实 `vl_embs`**~~ ✅ **已完成**（见 §7.2 / §11）。
 3. ~~**P4 前性能微基准**（§7.3）~~ ✅ **已完成**。
 4. ~~**P4 bridge / serve-tick**~~ ✅ **已完成**（见 §7.4）：真大脑 → buffer → QFormer → 小脑；分频延迟已测。
-5. **P4 websocket flag**：在 `socket_test_optimized_AR.py::DreamZeroPolicy.infer`（或同等 14B serve）用 flag 切换 joint-DiT / 快慢双系统；复用 `make_brain_encode`。
-6. **P3 训练**：方案 A 蒸馏 / B 冻大脑；QFormer 与小脑联合训练。
-7. **P5 评测**：端到端延迟分项 + N-延迟-成功率权衡曲线。
+5. ~~**P3 单样本可学性**~~ ✅ **已完成**（见 §7.5）：loss 下降 99.99%。
+6. **P3 离线数据生成**：从真实 DROID chunk 缓存 `vl_embs`、normalized state、teacher action、action mask 和块序；避免训练时反复运行 4.45s 的大脑。
+7. **P3 正式训练**：QFormer + 小脑联合训练；先小数据过拟合，再扩展数据量。
+8. **P4 websocket flag**：有可用小脑 checkpoint 后，在 14B serve 中切换 joint-DiT / 快慢双系统。
+9. **P5 评测**：端到端延迟分项 + N-延迟-成功率权衡曲线。
 
 ---
 
