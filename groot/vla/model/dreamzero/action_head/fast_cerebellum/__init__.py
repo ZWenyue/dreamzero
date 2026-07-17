@@ -3,6 +3,12 @@ from .async_scheduler import (
     FastSlowScheduleConfig,
     build_fast_slow_controller,
 )
+from .brain_encode import (
+    DEFAULT_TARGET_SEQ_LEN,
+    find_dit,
+    make_brain_encode,
+    normalize_state,
+)
 from .fast_cerebellum import (
     FastCerebellum,
     FastCerebellumConfig,
@@ -27,4 +33,8 @@ __all__ = [
     "WorldTokenizer",
     "WorldTokenizerConfig",
     "build_world_tokenizer",
+    "DEFAULT_TARGET_SEQ_LEN",
+    "find_dit",
+    "make_brain_encode",
+    "normalize_state",
 ]

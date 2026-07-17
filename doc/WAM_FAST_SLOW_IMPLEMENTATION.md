@@ -17,9 +17,11 @@
 | §4.2 | `vl_embs` 滚动窗口 buffer（多块视频历史，对齐因果窗口） | ✅ 已完成 |
 | §4.2-QFormer | 把滚动窗口压到固定 K 个 `world_tokens`（Perceiver-Resampler + 块序 embedding） | ✅ 已完成（CPU smoke 跑通） |
 | 真 `vl_embs` | 加载 DreamZero-DROID 14B，hook 捕获真实世界表征 shape/dtype/CFG | ✅ 已完成（见 §7.2 / §11） |
+| §7.3 微基准 | QFormer / 小脑 / 14B warm 延迟与显存 | ✅ 已完成（见 §7.3） |
+| P4-bridge | 真大脑 `vl_embs` → buffer → QFormer → 小脑 serve-tick 接线 | ✅ 已完成（见 §7.4；websocket flag 仍待） |
 | P3 | 小脑训练（蒸馏冷启动 / 联合微调，含 QFormer 联合训练） | ⛔ 未做（需定训练策略） |
-| P4-serve | 把控制器接进 serve / `infer()` | ⛔ 未做（真 `vl_embs` 格式已确认，可开工） |
-| P0 / P5 | 延迟基线、评测消融 | ⛔ 未做（需 GPU） |
+| P4-serve | websocket `infer()` flag 切换「原 joint-DiT」/「快慢双系统」 | ⛔ 未做（bridge 已通，可挂 serve） |
+| P0 / P5 | 延迟基线、评测消融 | ⛔ 未做（组件+tick 基线已有；端到端待 serve flag） |
 
 编排与小脑/QFormer 前向可在 **CPU** 用随机权重验证形状；真实 `vl_embs` 需 **14B checkpoint + GPU**（已在本机双卡 RTX PRO 6000 / ~98GB 上跑通）。
 
@@ -37,14 +39,18 @@ groot/vla/model/dreamzero/action_head/fast_cerebellum/
 ├── fast_cerebellum.py       # FastCerebellum + FastCerebellumConfig（改造版 FlowmatchingActionHead）
 ├── async_scheduler.py       # FastSlowController + FastSlowScheduleConfig（P4 核心；新增 world_tokenizer 注入）
 ├── world_buffer.py          # VLEmbsRollingBuffer + RollingWindowConfig（§4.2；新增 get_blocks()）
-└── world_tokenizer.py       # WorldTokenizer + WorldTokenizerConfig（QFormer，§4.2 / ADR-0001）
+├── world_tokenizer.py       # WorldTokenizer + WorldTokenizerConfig（QFormer，§4.2 / ADR-0001）
+└── brain_encode.py          # make_brain_encode / normalize_state（P4：真大脑 vl_embs 出口）
 
 scripts/dev/
 ├── test_fast_slow_forward.py          # M2 前向 smoke（对齐 14B：5120 / action32 / state64）
 ├── test_fast_slow_scheduler.py        # P4 调度逻辑单测
 ├── test_fast_slow_world_buffer.py     # §4.2 滚动窗口单测
 ├── test_fast_slow_world_tokenizer.py  # QFormer 前向 + 联合梯度 + 端到端 + controller 集成
-└── verify_vl_embs_droid.py            # 真实 14B vl_embs 捕获（GrootSimPolicy + head pre-hook）
+├── verify_vl_embs_droid.py            # 真实 14B vl_embs 捕获（GrootSimPolicy + head pre-hook）
+├── bench_fast_slow_micro.py           # §7.3：QFormer / 小脑 / 串行管线 GPU 微基准
+├── bench_brain_14b.py                 # §7.3：14B warm inference 延迟基线
+└── bench_fast_slow_serve_ticks.py     # P4：真大脑 + QFormer + 小脑 serve-tick 延迟
 ```
 
 ### 修改
@@ -285,6 +291,119 @@ python scripts/dev/verify_vl_embs_droid.py \
 
 对 Fast-Slow 的结论见 **§11**。
 
+### 7.3 P4 接入前性能微基准
+
+在接入 serve 之前先做一轮**组件级可行性测速**，尽早确认 QFormer 扫描真实滑动窗口的成本，以及小脑能否达到目标控制频率；该结果只用于架构选型和发现显存/延迟瓶颈，**不能替代** P4 接入后的端到端延迟数据。
+
+测试环境应与真实 serving 一致（B=1、bf16、CUDA），每组先 warmup，再用 CUDA Event + `torch.cuda.synchronize()` 统计 p50 / p95，并记录峰值显存：
+
+| 测试项 | 变量 | 目的 |
+|---|---|---|
+| 原始 14B warm inference | 固定真实 DROID 输入，多次重复 | 建立 P0 大脑延迟基线，排除首次编译/冷启动；当前首次 dummy 推理约 5.1s，不能直接作为稳定结果 |
+| QFormer 单独前向 | `max_blocks∈{1,3,5,9}`，`K∈{16,32,64}`，每块 `[1,1760,5120]` | 测量窗口长度增长后的延迟和峰值显存，确认 K/V 投影扫描长窗口是否成为新瓶颈 |
+| 小脑单独推理 | `K=32`，flow steps `∈{2,4,8}` | 测量一次 re-plan 的延迟，选择小脑采样步数 |
+| QFormer → 小脑 | 同一 CUDA stream 串行 | 得到当前快路径组件级延迟上界，检查 dtype / shape / 显存衔接 |
+
+```bash
+# 快路径（随机权重；RLinf .venv + Blackwell）
+python scripts/dev/bench_fast_slow_micro.py --device cuda:0 --dtype bfloat16
+
+# 14B 大脑 warm 基线（需 checkpoint）
+python scripts/dev/bench_brain_14b.py --model_path ./checkpoints/DreamZero-DROID --device cuda:0
+```
+
+#### 7.3.1 快路径结果（2026-07-16，RTX PRO 6000 Blackwell，bf16，warmup=5，repeats=20）
+
+**QFormer**（延迟几乎不随 K 变，随窗口块数近似线性；峰值显存随 tokens 涨）：
+
+| K | blocks | tokens | p50 (ms) | p95 (ms) | peak (MB) |
+|---|---|---|---|---|---|
+| 16/32/64 | 1 | 1760 | **0.64** | 0.65–0.67 | ~162 |
+| 16/32/64 | 3 | 5280 | **1.28–1.31** | 1.29–1.32 | ~310 |
+| 16/32/64 | 5 | 8800 | **1.89–1.90** | 1.90–1.91 | ~458 |
+| 16/32/64 | 9 | 15840 | **2.67–2.68** | 2.67–2.70 | ~755 |
+
+**小脑**（DiT-B，`K=32`；延迟近似 ∝ flow steps）：
+
+| steps | p50 (ms) | p95 (ms) | peak (MB) |
+|---|---|---|---|
+| 2 | **6.66** | 6.76 | 394 |
+| 4 | **13.33** | 13.38 | 394 |
+| 8 | **26.22** | 26.30 | 394 |
+
+**QFormer → 小脑串行**（K=32，steps=4；小脑占主导）：
+
+| blocks | p50 (ms) | p95 (ms) | peak (MB) |
+|---|---|---|---|
+| 1 | **13.86** | 13.98 | 545 |
+| 3 | **13.92** | 13.98 | 694 |
+| 5 | **14.02** | 14.07 | 841 |
+| 9 | **14.27** | 14.36 | 1138 |
+
+**结论（组件级）**：
+- QFormer 在真实窗口长度下**不是瓶颈**（≤3ms @ 9 blocks）；K∈{16,32,64} 延迟几乎无差异，默认 K=32 可保留。
+- 小脑一次 re-plan ≈ **13ms @ 4 steps**（≈75 Hz 理论上界，未计调度/IO）；2 steps ≈ 6.7ms，8 steps ≈ 26ms。
+- 快路径串行峰值显存 ≤ ~1.1GB，相对 14B 大脑可忽略。
+- 用默认 `k=4`、steps=4：平均每 execution tick 仅小脑摊销 ≈ `13.3/4 ≈ 3.3ms`（未计大脑）；大脑成本仍是系统瓶颈，见 14B warm 基线。
+
+#### 7.3.2 14B warm inference 基线（2026-07-16，同机，warmup=2，repeats=5）
+
+| 指标 | 值 |
+|---|---|
+| p50 | **4445.8 ms**（≈4.45 s / 次） |
+| p95 | 4456.6 ms |
+| mean | 4445.7 ms |
+| min / max | 4432.3 / 4458.0 ms |
+| peak CUDA alloc | **~50.5 GB** |
+
+首次冷启动曾见 ~5.1s；warmup 后稳定在 **~4.45s**。相对快路径（QFormer+小脑 ≈14ms），大脑仍是绝对瓶颈（约 **300×**）。
+
+代入公式（steps=4，9 blocks）：平均每 execution tick ≈ `(4446 + 2.7)/(k·N) + 13.3/k` ms。例：`k=4, N=4` → ≈ `278 + 3.3 ≈ 281` ms/tick（≈3.6 Hz 动作，若串行等大脑）；若大脑异步、执行 tick 只跑小脑，则非 refresh 路径可达 ~`13.3/k ≈ 3.3` ms/tick（理论上百 Hz 量级，仍受 IO/调度限制）。
+
+P4 接入后再做**正式端到端测试**：分别统计 brain-refresh tick、非 refresh 的 cerebellum re-plan、纯动作消费 tick，并对 `N`、`k` 组合测实际动作频率。串行情况下平均每 execution tick 的理论计算成本为：
+
+```text
+(T_brain + T_qformer) / (k × N) + T_cerebellum / k
+```
+
+代入当前默认（steps=4，T_qformer≈2.7ms @9 blocks，T_cerebellum≈13.3ms）：
+
+```text
+(T_brain + 2.7) / (k · N) + 13.3 / k   (ms / execution tick)
+```
+
+若 serving 使用独立 CUDA stream 或异步流水，应以实测 wall-clock / action Hz 为准，不能直接相加组件耗时。
+
+### 7.4 P4 serve-tick 接线实验（真大脑 + QFormer + 小脑）
+
+在改 websocket serve 之前，用 bridge 把真实 14B `vl_embs` 接到 `FastSlowController`，验证形状与分频延迟。
+
+**新增代码**：
+- `fast_cerebellum/brain_encode.py`：`make_brain_encode(policy)`（head pre-hook，保留最后一次 seq=1760 的块）、`normalize_state(policy, obs)`
+- `scripts/dev/bench_fast_slow_serve_ticks.py`：N/k 分频跑 execution ticks，分类计时
+
+```bash
+python scripts/dev/bench_fast_slow_serve_ticks.py \
+  --model_path ./checkpoints/DreamZero-DROID \
+  --device cuda:0 --N 2 --k 4 --ticks 16 --warmup-brain 1
+```
+
+**结果（2026-07-16，N=2，k=4，chunk=24，QFormer on，cere steps=4）**：
+
+| tick 类型 | n | p50 | 含义 |
+|---|---|---|---|
+| `brain_refresh` | 1（warmup 另 1 次已丢弃） | **4456.9 ms** | 真 14B encode + QFormer + 小脑 re-plan |
+| `cere_replan` | 2 | **15.2 ms** | 冻结 `world_tokens` 上只跑小脑（含 `normalize_state`） |
+| `consume` | 12 | **~0.0 ms** | 从 chunk 取一步，无模型前向 |
+
+其它观测：
+- 冻结表征 `world_tokens shape=(1, 32, 5120) dtype=bfloat16`（QFormer 输出）
+- buffer 随 refresh 增长：`buf_blocks=1 → 2`
+- 计数器 `brain=2 cere=4 tick=16`，与 N/k 门控一致
+- `cere_replan` 比组件微基准 ~13.3 ms 略高（~15 ms），差在 transform / host sync
+
+**结论**：快慢分频在真实大脑出口上**形状与调度均正确**；非 refresh 路径已把单步动作延迟压到「小脑 replan ~15 ms / 消费 ~0 ms」，大脑仍只在 `1/(k·N)` 频率出现。下一步把同一 bridge 挂进 `DreamZeroPolicy.infer`（websocket flag）。
+
 ---
 
 ## 8. 环境注意事项
@@ -301,10 +420,12 @@ python scripts/dev/verify_vl_embs_droid.py \
 ## 9. 后续待办（建议顺序）
 
 1. ~~**QFormer 压缩**（§4.2）~~ ✅ **已完成**（见 §10）。
-2. ~~**验证真实 `vl_embs`**~~ ✅ **已完成**（见 §7.2 / §11）：5120 / bf16 / B=1 / 块长 1760（偶发 880 首帧）。
-3. **serve 路径接入**（P4）：在 serve / `infer()` 用 flag 切换「原 joint-DiT」/「快慢双系统」；brain refresh 输出按 §11 约定喂 buffer →（可选）QFormer → 小脑。
-4. **P3 训练**：14B 联合微调不现实 → 走 **方案 A 蒸馏 / B 冻大脑**；QFormer 必须与小脑**联合训练**，且训练窗口分布须匹配 serve（滚动多块）。写训练脚本。
-5. **P0 基线 + P5 评测**：延迟分项 + N-延迟-成功率权衡曲线（论文主图），均需 GPU。
+2. ~~**验证真实 `vl_embs`**~~ ✅ **已完成**（见 §7.2 / §11）。
+3. ~~**P4 前性能微基准**（§7.3）~~ ✅ **已完成**。
+4. ~~**P4 bridge / serve-tick**~~ ✅ **已完成**（见 §7.4）：真大脑 → buffer → QFormer → 小脑；分频延迟已测。
+5. **P4 websocket flag**：在 `socket_test_optimized_AR.py::DreamZeroPolicy.infer`（或同等 14B serve）用 flag 切换 joint-DiT / 快慢双系统；复用 `make_brain_encode`。
+6. **P3 训练**：方案 A 蒸馏 / B 冻大脑；QFormer 与小脑联合训练。
+7. **P5 评测**：端到端延迟分项 + N-延迟-成功率权衡曲线。
 
 ---
 
@@ -349,4 +470,4 @@ build_world_tokenizer(config=None, **overrides) -> WorldTokenizer
 | 动作布局？ | joint `(24,7)` + gripper `(24,)` | 与小脑 `action_dim=32` pad/mask 约定一致 |
 | P1 出口是否等于 head 输入？ | 是（pre-hook 捕获） | 可用 hook 或 `return_vl_embs=True` 两种方式取数 |
 
-**下一步自然动作**：P4-serve——在 brain refresh 回调里取当前块的 `[1, 1760, 5120]` `vl_embs`，`append` →（可选）`WorldTokenizer` → 冻结给小脑；执行 tick 只带最新 state 重规划。
+**下一步自然动作**：把 §7.4 bridge 挂进 14B websocket `infer()`（flag 切换）；brain refresh 取 `[1,1760,5120]` → buffer → QFormer → 冻结；执行 tick 只带最新 state 重规划/消费。
