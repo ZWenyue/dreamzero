@@ -20,7 +20,8 @@
 | §7.3 微基准 | QFormer / 小脑 / 14B warm 延迟与显存 | ✅ 已完成（见 §7.3） |
 | P4-bridge | 真大脑 `vl_embs` → buffer → QFormer → 小脑 serve-tick 接线 | ✅ 已完成（见 §7.4；websocket flag 仍待） |
 | P3-smoke | 真 14B `vl_embs` + teacher action，QFormer/小脑联合单样本过拟合 | ✅ 已完成（见 §7.5） |
-| P3-full | 离线特征数据集 + 蒸馏/冻结大脑正式训练 | ⛔ 未做 |
+| P3-cache | 真 DROID episode 离线缓存 + 无 14B student 训练/checkpoint smoke | ✅ 已完成（见 §7.6） |
+| P3-full | 扩大离线特征数据集 + 正式蒸馏训练 | ⛔ 未做 |
 | P4-serve | websocket `infer()` flag 切换「原 joint-DiT」/「快慢双系统」 | ⛔ 未做（bridge 已通，可挂 serve） |
 | P0 / P5 | 延迟基线、评测消融 | ⛔ 未做（组件+tick 基线已有；端到端待 serve flag） |
 
@@ -41,7 +42,8 @@ groot/vla/model/dreamzero/action_head/fast_cerebellum/
 ├── async_scheduler.py       # FastSlowController + FastSlowScheduleConfig（P4 核心；新增 world_tokenizer 注入）
 ├── world_buffer.py          # VLEmbsRollingBuffer + RollingWindowConfig（§4.2；新增 get_blocks()）
 ├── world_tokenizer.py       # WorldTokenizer + WorldTokenizerConfig（QFormer，§4.2 / ADR-0001）
-└── brain_encode.py          # make_brain_encode / normalize_state（P4：真大脑 vl_embs 出口）
+├── brain_encode.py          # make_brain_encode / normalize_state / causal reset
+└── offline_cache.py         # P3：versioned safetensors block cache + rolling-window reader
 
 scripts/dev/
 ├── test_fast_slow_forward.py          # M2 前向 smoke（对齐 14B：5120 / action32 / state64）
@@ -52,7 +54,9 @@ scripts/dev/
 ├── bench_fast_slow_micro.py           # §7.3：QFormer / 小脑 / 串行管线 GPU 微基准
 ├── bench_brain_14b.py                 # §7.3：14B warm inference 延迟基线
 ├── bench_fast_slow_serve_ticks.py     # P4：真大脑 + QFormer + 小脑 serve-tick 延迟
-└── train_fast_slow_one_sample.py      # P3：真表征/teacher action 单样本联合过拟合
+├── train_fast_slow_one_sample.py      # P3：真表征/teacher action 单样本联合过拟合
+├── cache_fast_slow_droid.py           # P3：按轨迹生成真 DROID teacher block cache
+└── train_fast_slow_cached_smoke.py    # P3：无 14B 缓存训练 + checkpoint round-trip
 ```
 
 ### 修改
@@ -438,6 +442,64 @@ python scripts/dev/train_fast_slow_one_sample.py \
 
 **边界**：这只是单个 synthetic observation 的 teacher-output 过拟合，不代表策略质量或泛化；本次默认蒸馏 teacher 的全部 32 个 padded action 输出。正式训练应使用真实 DROID 数据，并明确比较「仅真实 8 维 action mask」与「蒸馏 teacher 32 维输出」。
 
+### 7.6 P3 真 DROID 离线缓存与无大脑训练
+
+目的：把 14B teacher 的慢推理与 student 的高频训练彻底拆开；每个因果 block 只生成/存储一次，训练时按 episode 顺序动态恢复 `sink + recent` 窗口。
+
+缓存格式（schema v1）：
+- 每个 chunk 一个原子写入的 safetensors 文件，保存 `vl_embs [1760,5120] bf16`、normalized state `[1,64] bf16`、teacher action `[24,32] bf16`、action mask `[24,32] bool` 和 step；
+- `manifest.json` 固定模型、数据源、维度、mask 策略和 schema version；已存在文件自动跳过，支持恢复；
+- 不重复保存完整窗口。reader 只从同一 episode 取历史块；超过 9 块时恢复「首块 sink + 最近 8 块」。
+
+真实数据 smoke 使用 Hugging Face `GEAR-Dreams/DreamZero-DROID-Data` 的 episode 0。完整数据约 32.38 GiB；本次只下载 episode 0 的 parquet、3 路视频和 metadata（25 MiB）。生成命令：
+
+```bash
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+python scripts/dev/cache_fast_slow_droid.py \
+  --model-path ./checkpoints/DreamZero-DROID \
+  --dataset-path ./data/droid_lerobot_min \
+  --output-dir ./data/fast_slow_cache_smoke_v1 \
+  --device cuda:0 --num-episodes 1 --max-chunks-per-episode 2
+```
+
+输入时序对齐 serve：episode 首块读取 1 帧；后续 refresh 读取最近 4 个真实视频帧；每 24 个 action step 生成一个 teacher block。trajectory 切换时清理 `current_start_frame`、KV/cross-attention cache、image feature 和 language 状态。
+
+**缓存结果（2026-07-19）**：
+
+| 指标 | 结果 |
+|---|---|
+| 真实 episode / chunk | **1 / 2**（episode 0，step 0 / 24） |
+| 两块 `vl_embs` | 均为 **`[1,1760,5120] bf16`** |
+| teacher action / state | **`[1,24,32]` / `[1,1,64]`** |
+| action mask | 仅真实前 8 维，**192 true** |
+| 14B block 时间 | **4.68 s / 4.45 s** |
+| cache 大小 | **35 MiB**（每块约 17.2 MiB） |
+| 恢复窗口 | chunk 0 → 1 块；chunk 1 → 2 块，顺序正确 |
+
+随后退出 14B 进程，仅从缓存训练：
+
+```bash
+python scripts/dev/train_fast_slow_cached_smoke.py \
+  --cache-dir ./data/fast_slow_cache_smoke_v1 \
+  --checkpoint-path ./data/fast_slow_student_smoke.safetensors \
+  --device cuda:0 --steps 50 --lr 1e-4
+```
+
+**无大脑 student 结果（两块窗口，bf16）**：
+
+| 指标 | 结果 |
+|---|---|
+| 初始 / fixed-train loss | **1.195312 / 0.000172** |
+| loss 降幅 | **99.99%** |
+| 训练速度 | **0.029 s/step**（50 步 1.47 s） |
+| peak CUDA alloc | **2.32 GiB** |
+| checkpoint | **461.7 MiB safetensors** |
+| checkpoint round-trip | fixed-train / eval-mode loss 均精确一致 |
+
+**结论**：`真实 DROID → 14B teacher cache → rolling-window reader → QFormer + FastCerebellum` 的 P3 离线链路已打通；训练阶段不再需要驻留 14B，峰值显存从单样本 teacher 实验的 47.12 GiB 降到 2.32 GiB。
+
+**边界**：固定 dropout/noise 路径可过拟合，但本次只有一个目标窗口，切到 `eval()`（关闭 dropout）后 loss 为 0.886719，说明它尚未学到对 dropout/noise 分布稳健的解；这不是可用策略 checkpoint。下一步必须扩大真实 chunk 数量、随机化 flow noise/timestep，并以独立 validation episode 的 eval-mode loss 与 action rollout 指标选模。
+
 ---
 
 ## 8. 环境注意事项
@@ -458,8 +520,8 @@ python scripts/dev/train_fast_slow_one_sample.py \
 3. ~~**P4 前性能微基准**（§7.3）~~ ✅ **已完成**。
 4. ~~**P4 bridge / serve-tick**~~ ✅ **已完成**（见 §7.4）：真大脑 → buffer → QFormer → 小脑；分频延迟已测。
 5. ~~**P3 单样本可学性**~~ ✅ **已完成**（见 §7.5）：loss 下降 99.99%。
-6. **P3 离线数据生成**：从真实 DROID chunk 缓存 `vl_embs`、normalized state、teacher action、action mask 和块序；避免训练时反复运行 4.45s 的大脑。
-7. **P3 正式训练**：QFormer + 小脑联合训练；先小数据过拟合，再扩展数据量。
+6. ~~**P3 离线链路 smoke**~~ ✅ **已完成**（见 §7.6）：真 episode 两块缓存、窗口恢复、无 14B 训练和 checkpoint round-trip 均通过。
+7. **P3 扩大缓存与正式训练**：先生成多个 train/validation episode；随机化 flow noise/timestep，监控 eval-mode validation loss，再逐步扩展数据量。
 8. **P4 websocket flag**：有可用小脑 checkpoint 后，在 14B serve 中切换 joint-DiT / 快慢双系统。
 9. **P5 评测**：端到端延迟分项 + N-延迟-成功率权衡曲线。
 

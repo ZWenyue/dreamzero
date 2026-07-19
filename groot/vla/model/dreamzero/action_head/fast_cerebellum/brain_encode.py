@@ -16,6 +16,23 @@ import torch
 DEFAULT_TARGET_SEQ_LEN = 1760
 
 
+def reset_brain_causal_state(policy: Any) -> None:
+    """Clear DreamZero action-head state between independent trajectories."""
+    action_head = policy.trained_model.action_head
+    action_head.current_start_frame = 0
+    for name in (
+        "kv_cache1",
+        "kv_cache_neg",
+        "crossattn_cache",
+        "crossattn_cache_neg",
+        "clip_feas",
+        "ys",
+        "language",
+    ):
+        if hasattr(action_head, name):
+            setattr(action_head, name, None)
+
+
 def find_dit(policy: Any) -> torch.nn.Module:
     """Locate ``CausalWanModel`` inside a loaded ``GrootSimPolicy``."""
     action_head = policy.trained_model.action_head
