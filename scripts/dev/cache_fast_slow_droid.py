@@ -153,6 +153,9 @@ def main() -> int:
         embodiment_tag=EmbodimentTag.OXE_DROID,
         model_path=str(model_path),
         device=args.device,
+        # The full DreamZero checkpoint immediately overwrites DiT parameters.
+        # Avoid downloading/loading the redundant base Wan DiT first.
+        model_config_overrides=["action_head_cfg.config.skip_component_loading=true"],
     )
     policy.trained_model.requires_grad_(False)
     policy.trained_model.eval()

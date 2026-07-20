@@ -21,6 +21,7 @@
 | P4-bridge | 真大脑 `vl_embs` → buffer → QFormer → 小脑 serve-tick 接线 | ✅ 已完成（见 §7.4；websocket flag 仍待） |
 | P3-smoke | 真 14B `vl_embs` + teacher action，QFormer/小脑联合单样本过拟合 | ✅ 已完成（见 §7.5） |
 | P3-cache | 真 DROID episode 离线缓存 + 无 14B student 训练/checkpoint smoke | ✅ 已完成（见 §7.6） |
+| RoboTwin-transfer | DROID world encoder + RoboTwin Aloha 14-D 监督迁移 smoke | ✅ 已完成（见 §7.7） |
 | P3-full | 扩大离线特征数据集 + 正式蒸馏训练 | ⛔ 未做 |
 | P4-serve | websocket `infer()` flag 切换「原 joint-DiT」/「快慢双系统」 | ⛔ 未做（bridge 已通，可挂 serve） |
 | P0 / P5 | 延迟基线、评测消融 | ⛔ 未做（组件+tick 基线已有；端到端待 serve flag） |
@@ -56,6 +57,7 @@ scripts/dev/
 ├── bench_fast_slow_serve_ticks.py     # P4：真大脑 + QFormer + 小脑 serve-tick 延迟
 ├── train_fast_slow_one_sample.py      # P3：真表征/teacher action 单样本联合过拟合
 ├── cache_fast_slow_droid.py           # P3：按轨迹生成真 DROID teacher block cache
+├── cache_fast_slow_robotwin.py        # 迁移测试：DROID world features + RoboTwin GT action
 └── train_fast_slow_cached_smoke.py    # P3：无 14B 缓存训练 + checkpoint round-trip
 ```
 
@@ -500,6 +502,42 @@ python scripts/dev/train_fast_slow_cached_smoke.py \
 
 **边界**：固定 dropout/noise 路径可过拟合，但本次只有一个目标窗口，切到 `eval()`（关闭 dropout）后 loss 为 0.886719，说明它尚未学到对 dropout/noise 分布稳健的解；这不是可用策略 checkpoint。下一步必须扩大真实 chunk 数量、随机化 flow noise/timestep，并以独立 validation episode 的 eval-mode loss 与 action rollout 指标选模。
 
+### 7.7 RoboTwin-Clean 迁移 smoke
+
+数据集 `/home/luogang/share/zwy/Projects/DATA/RoboTwin-Clean` 是 LeRobot v2.1：50 个任务、2500 个 episode、549787 帧、15 fps、3 路 `640×480` 相机，Aloha 双臂 state/action 均为 14 维。按 24-step stride 全量约产生 24116 个 block，即约 405 GiB bf16 cache。
+
+DreamZero-DROID checkpoint 只有 `oxe_droid` 的 8-D 单臂 metadata，不能把 RoboTwin 直接当 DROID teacher 蒸馏数据。因此本实验明确采用**迁移学习**语义：
+- 冻结 DROID 14B，仅把 RoboTwin 3 相机映射到 DROID 3 相机入口并提取 `vl_embs`；
+- `640×480` 图像先中心裁剪到 16:9，再缩放为 `320×180`；
+- brain action branch 使用 neutral 8-D pseudo-state，student 单独接收 q01/q99 归一化的真实 14-D Aloha state；
+- target 使用 RoboTwin ground-truth absolute action（14 维 pad 到 32），不是 DROID teacher action。
+
+```bash
+python scripts/dev/cache_fast_slow_robotwin.py \
+  --model-path ./checkpoints/DreamZero-DROID \
+  --dataset-root /home/luogang/share/zwy/Projects/DATA/RoboTwin-Clean \
+  --task adjust_bottle --num-episodes 1 --max-chunks-per-episode 2 \
+  --output-dir ./data/fast_slow_robotwin_adjust_bottle_smoke_v1
+```
+
+**结果（2026-07-20，`adjust_bottle` episode 0）**：
+
+| 指标 | 结果 |
+|---|---|
+| 两个 refresh | step 0：1 帧；step 24：帧 21–24 |
+| `vl_embs` | 两块均为 **`[1,1760,5120] bf16`** |
+| RoboTwin state / action | **`[1,1,64]` / `[1,24,32]`**，真实前 14 维 |
+| action mask | **336 true**（24×14） |
+| 14B block 时间 | **4.69 s / 4.45 s** |
+| cache | **35 MiB** |
+| student fixed-train loss | **1.703125 → 0.000147（99.99%）** |
+| student 速度 / 显存 | **0.029 s/step / 2.32 GiB** |
+| checkpoint round-trip | **通过**（461.7 MiB） |
+
+**结论**：RoboTwin 的真实图像、语言、双臂 state/action 已能穿过离线 cache、QFormer 和 FastCerebellum；shape、mask、归一化及梯度链路正确。
+
+**边界**：单窗口 eval-mode loss 仍为 1.093750，此 checkpoint 仅证明接口可学，不代表 RoboTwin 成功率。DROID world encoder 对 RoboTwin/Aloha 是跨 embodiment OOD；正式 benchmark 前需多 episode 随机训练、独立 validation，并实现 14-D action unnormalize 与 RoboTwin env action adapter。
+
 ---
 
 ## 8. 环境注意事项
@@ -521,9 +559,10 @@ python scripts/dev/train_fast_slow_cached_smoke.py \
 4. ~~**P4 bridge / serve-tick**~~ ✅ **已完成**（见 §7.4）：真大脑 → buffer → QFormer → 小脑；分频延迟已测。
 5. ~~**P3 单样本可学性**~~ ✅ **已完成**（见 §7.5）：loss 下降 99.99%。
 6. ~~**P3 离线链路 smoke**~~ ✅ **已完成**（见 §7.6）：真 episode 两块缓存、窗口恢复、无 14B 训练和 checkpoint round-trip 均通过。
-7. **P3 扩大缓存与正式训练**：先生成多个 train/validation episode；随机化 flow noise/timestep，监控 eval-mode validation loss，再逐步扩展数据量。
-8. **P4 websocket flag**：有可用小脑 checkpoint 后，在 14B serve 中切换 joint-DiT / 快慢双系统。
-9. **P5 评测**：端到端延迟分项 + N-延迟-成功率权衡曲线。
+7. ~~**RoboTwin 迁移 smoke**~~ ✅ **已完成**（见 §7.7）：Aloha 14-D GT 监督接口打通。
+8. **P3 扩大缓存与正式训练**：先生成多个 train/validation episode；随机化 flow noise/timestep，监控 eval-mode validation loss，再逐步扩展数据量。
+9. **P4 websocket flag**：有可用小脑 checkpoint 后，在 14B serve 中切换 joint-DiT / 快慢双系统。
+10. **P5 评测**：端到端延迟分项 + N-延迟-成功率权衡曲线。
 
 ---
 
